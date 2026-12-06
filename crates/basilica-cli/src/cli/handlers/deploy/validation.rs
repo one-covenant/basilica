@@ -109,17 +109,45 @@ fn validate_ports(ports: &[String]) -> Result<(), DeployError> {
     }
 
     for port_spec in ports {
-        let port_str = port_spec.split(':').next().unwrap_or(port_spec);
-        let port: u16 = port_str.parse().map_err(|_| DeployError::Validation {
-            message: format!("Invalid port number: {}", port_str),
-        })?;
+        validate_port_spec(port_spec)?;
+    }
+    Ok(())
+}
 
-        if !(MIN_PORT..=MAX_PORT).contains(&port) {
+/// Validate a single PORT[:NAME] specification
+fn validate_port_spec(port_spec: &str) -> Result<(), DeployError> {
+    let (port_str, port_name) = match port_spec.split_once(':') {
+        Some((p, name)) => (p, Some(name)),
+        None => (port_spec, None),
+    };
+
+    if port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(DeployError::Validation {
+            message: format!("Invalid port number: {}", port_str),
+        });
+    }
+
+    let port: u16 = port_str.parse().map_err(|_| DeployError::Validation {
+        message: format!("Invalid port number: {}", port_str),
+    })?;
+
+    if !(MIN_PORT..=MAX_PORT).contains(&port) {
+        return Err(DeployError::Validation {
+            message: format!("Port must be between {}-{}", MIN_PORT, MAX_PORT),
+        });
+    }
+
+    if let Some(name) = port_name {
+        if name.is_empty() || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
             return Err(DeployError::Validation {
-                message: format!("Port must be between {}-{}", MIN_PORT, MAX_PORT),
+                message: format!(
+                    "Invalid port name '{}' in '{}'. Use alphanumeric characters or hyphens",
+                    name, port_spec
+                ),
             });
         }
     }
+
     Ok(())
 }
 
@@ -160,12 +188,16 @@ fn validate_resources(resources: &ResourceOptions) -> Result<(), DeployError> {
     Ok(())
 }
 
-/// Validate CPU format (e.g., "500m", "2")
+/// Validate CPU format (e.g., "500m", "2", "0.5")
 fn validate_cpu_format(cpu: &str) -> Result<(), DeployError> {
     let valid = if let Some(milli) = cpu.strip_suffix('m') {
-        milli.parse::<u32>().is_ok()
+        !milli.is_empty()
+            && milli.bytes().all(|b| b.is_ascii_digit())
+            && milli.parse::<u32>().is_ok_and(|v| v > 0)
     } else {
-        cpu.parse::<f64>().is_ok()
+        !cpu.is_empty()
+            && cpu.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+            && cpu.parse::<f64>().is_ok_and(|v| v.is_finite() && v > 0.0)
     };
 
     if !valid {
@@ -178,18 +210,19 @@ fn validate_cpu_format(cpu: &str) -> Result<(), DeployError> {
 
 /// Validate memory format (e.g., "512Mi", "2Gi")
 fn validate_memory_format(memory: &str) -> Result<(), DeployError> {
-    let suffixes = ["Mi", "Gi", "M", "G", "Ki", "K"];
-    let has_suffix = suffixes.iter().any(|s| memory.ends_with(s));
-
-    if !has_suffix {
-        return Err(DeployError::Validation {
+    const SUFFIXES: &[&str] = &["Mi", "Gi", "Ki", "M", "G", "K"];
+    let num_str = SUFFIXES
+        .iter()
+        .find_map(|s| memory.strip_suffix(s))
+        .ok_or_else(|| DeployError::Validation {
             message: format!("Invalid memory format: {}. Use '512Mi' or '2Gi'", memory),
-        });
-    }
+        })?;
 
-    // Extract numeric part
-    let num_str: String = memory.chars().take_while(|c| c.is_ascii_digit()).collect();
-    if num_str.parse::<u32>().is_err() {
+    let valid = !num_str.is_empty()
+        && num_str.bytes().all(|b| b.is_ascii_digit())
+        && num_str.parse::<u64>().is_ok_and(|v| v > 0);
+
+    if !valid {
         return Err(DeployError::Validation {
             message: format!("Invalid memory value: {}", memory),
         });
@@ -874,5 +907,83 @@ mod tests {
             ..Default::default()
         };
         assert!(validate_topology_spread(&options, 5).is_ok());
+    }
+
+    #[test]
+    fn test_validate_memory_format_valid() {
+        for valid in ["512Mi", "2Gi", "1024Ki", "500M", "1G", "1000K"] {
+            assert!(
+                validate_memory_format(valid).is_ok(),
+                "expected {valid} to be valid"
+            );
+        }
+    }
+
+    #[test]
+    fn test_validate_memory_format_rejects_malformed_and_zero() {
+        for invalid in [
+            "", "512", "Gi", "0Gi", "0Mi", "512fooGi", "1.5Gi", "1.5.2Gi", "-512Mi", "+512Mi",
+            " 512Mi", "512Mi ",
+        ] {
+            assert!(
+                validate_memory_format(invalid).is_err(),
+                "expected {invalid:?} to be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn test_validate_cpu_format_valid() {
+        for valid in ["500m", "1000m", "1", "2", "0.5", "1.25"] {
+            assert!(
+                validate_cpu_format(valid).is_ok(),
+                "expected {valid} to be valid"
+            );
+        }
+    }
+
+    #[test]
+    fn test_validate_cpu_format_rejects_invalid_signs_special_floats_and_zero() {
+        for invalid in [
+            "", "m", "0", "0.0", "0m", "-2", "+2", "-500m", "+500m", "500.5m", "NaN", "inf",
+            "-inf", "1e5", "1.2.3", ".", " 2",
+        ] {
+            assert!(
+                validate_cpu_format(invalid).is_err(),
+                "expected {invalid:?} to be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn test_validate_ports_valid_and_invalid() {
+        assert!(validate_ports(&["8000".to_string(), "9090:metrics-1".to_string()]).is_ok());
+
+        for invalid in [
+            "",
+            "0",
+            "65536",
+            "+8000",
+            ":http",
+            "8000:",
+            "8000:http:extra",
+            "8000:bad name",
+        ] {
+            assert!(
+                validate_ports(&[invalid.to_string()]).is_err(),
+                "expected port {invalid:?} to be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn test_validate_resources_rejects_malformed_memory_bypass() {
+        let resources = ResourceOptions {
+            cpu: "2".to_string(),
+            memory: "512fooGi".to_string(),
+            cpu_request: None,
+            memory_request: Some("1Gi".to_string()),
+        };
+        assert!(validate_resources(&resources).is_err());
     }
 }
